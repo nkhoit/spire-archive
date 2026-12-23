@@ -72,4 +72,6 @@ Modded content (`data/mods/`) keeps each mod's own license: Downfall is from [Do
 
 ## Deployment
 
-Pushes to `main` auto-deploy via GitHub Actions → Docker → Azure Container Apps, behind Cloudflare.
+A push to `main` builds `ghcr.io/nkhoit/spire-archive` with the workflow's package token. The full commit tag resolves to a digest. Both staging and production deploy that same digest behind Cloudflare. Staging must pass the Playwright suite first. A failure restores the previous image, so retain earlier digests. Run `bash infra/deploy.sh` to run the same pipeline manually.
+
+The workflow checks the pre-provisioned package visibility before upload. For a deliberately public package, set the repository variable `GHCR_IMAGE_VISIBILITY` to `public`; staging and production must be able to pull anonymously. Otherwise the workflow requires a private package and `GHCR_PULL_TOKEN` (a classic token with `read:packages` for the pull user). Never use a short-lived workflow token as the Azure registry credential. `infra/main.bicep` manages the environment and logs, not a registry. Existing app names, domains, and the `AZURE_CREDENTIALS` login are unchanged.

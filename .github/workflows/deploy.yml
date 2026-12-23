@@ -3,65 +3,63 @@ name: Deploy to Azure Container Apps
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: deploy-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   APP_NAME: sts1-data
-  LOCATION: westus2
+
+  IMAGE: ghcr.io/nkhoit/spire-archive
+  PACKAGE_PATH: users/nkhoit/packages/container/spire-archive
+  VISIBILITY: ${{ vars.GHCR_IMAGE_VISIBILITY || 'private' }}
 
 jobs:
   build:
-    if: github.repository == 'nkhoit/spire-archive'
+    if: github.repository == 'nkhoit/spire-archive' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     outputs:
-      acr_name: ${{ steps.infra.outputs.acr_name }}
-      acr_login: ${{ steps.infra.outputs.acr_login }}
-      env_name: ${{ steps.infra.outputs.env_name }}
-      tag: ${{ steps.tag.outputs.tag }}
+      image: ${{ steps.publish.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Azure Login
-        uses: azure/login@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
-
-      - name: Deploy infrastructure (ACR + Environment)
-        id: infra
+          persist-credentials: false
+      - name: Build Linux image
         run: |
-          RG="${APP_NAME}-rg"
-          az group create -n "$RG" -l "$LOCATION" > /dev/null
-
-          DEPLOY_JSON=$(az deployment group create \
-            -g "$RG" \
-            -f infra/main.bicep \
-            -p location="$LOCATION" appName="$APP_NAME" \
-            -o json)
-
-          ACR_NAME=$(echo "$DEPLOY_JSON" | jq -r '.properties.outputs.acrName.value')
-          ACR_LOGIN=$(echo "$DEPLOY_JSON" | jq -r '.properties.outputs.acrLoginServer.value')
-          ENV_NAME=$(echo "$DEPLOY_JSON" | jq -r '.properties.outputs.envName.value')
-          echo "acr_name=$ACR_NAME" >> "$GITHUB_OUTPUT"
-          echo "acr_login=$ACR_LOGIN" >> "$GITHUB_OUTPUT"
-          echo "env_name=$ENV_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Set tag
-        id: tag
-        run: echo "tag=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push image
+          docker build --platform linux/amd64 --provenance=false --build-arg "GIT_SHA=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:$GITHUB_SHA" .
+      - name: Publish and verify the exact GHCR digest
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ACR_NAME="${{ steps.infra.outputs.acr_name }}"
-          ACR_LOGIN="${{ steps.infra.outputs.acr_login }}"
-          TAG="${{ steps.tag.outputs.tag }}"
-
-          az acr login -n "$ACR_NAME"
-          docker build -t "$ACR_LOGIN/$APP_NAME:$TAG" -t "$ACR_LOGIN/$APP_NAME:latest" .
-          docker push "$ACR_LOGIN/$APP_NAME:$TAG"
-          docker push "$ACR_LOGIN/$APP_NAME:latest"
+          set -euo pipefail
+          # Enforce the pre-provisioned package's visibility before any image upload.
+          test "$(gh api "$PACKAGE_PATH" --jq .visibility)" = "$VISIBILITY"
+          export DOCKER_CONFIG="$RUNNER_TEMP/publish-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for attempt in 1 2 3; do
+            if docker push --platform linux/amd64 "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 10
+          done
+          digest=$(awk '$2=="digest:" { print $3 }' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker manifest inspect "$IMAGE@$digest" >/dev/null
+          test "$(gh api "$PACKAGE_PATH" --jq .visibility)" = "$VISIBILITY"
+          echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
 
   staging:
     needs: build
@@ -75,18 +73,57 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Ensure the managed environment exists
+        run: az deployment group create -g "${APP_NAME}-rg" -f infra/main.bicep -p appName="$APP_NAME" --output none
+
       - name: Capture current image
         id: prev
         run: |
-          IMG=$(az containerapp show -n "${APP_NAME}-staging" -g "${APP_NAME}-rg" --query "properties.template.containers[0].image" -o tsv 2>/dev/null || echo "")
+          IMG=$(az containerapp show -n "${APP_NAME}-staging" -g "${APP_NAME}-rg" --query "properties.template.containers[0].image" -o tsv)
+          test -n "$IMG"
           echo "image=$IMG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify GHCR pull before changing the app
+        env:
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          RELEASE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/read-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          if [ "$VISIBILITY" = public ]; then
+            docker pull --quiet "$RELEASE"
+            exit 0
+          fi
+          test -n "$GHCR_PULL_TOKEN" || { echo 'Missing GHCR_PULL_TOKEN'; exit 1; }
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_PULL_TOKEN" | docker login ghcr.io -u nkhoit --password-stdin
+          docker pull --quiet "$RELEASE"
+          az containerapp registry set -n "${APP_NAME}-staging" -g "${APP_NAME}-rg" --server ghcr.io \
+            --username nkhoit --password "$GHCR_PULL_TOKEN" --output none
 
       - name: Deploy to staging
         run: |
           az containerapp update \
             -n "${APP_NAME}-staging" \
             -g "${APP_NAME}-rg" \
-            --image "${{ needs.build.outputs.acr_login }}/$APP_NAME:${{ needs.build.outputs.tag }}"
+            --image "${{ needs.build.outputs.image }}"
+
+      - name: Require the new revision to become ready
+        env:
+          RELEASE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..36}; do
+            state=$(az containerapp show -n "${APP_NAME}-staging" -g "${APP_NAME}-rg" --query '{latest:properties.latestRevisionName,ready:properties.latestReadyRevisionName,image:properties.template.containers[0].image}' -o json)
+            if jq -e --arg image "$RELEASE" '.image == $image and .latest != null and .latest == .ready' <<< "$state" >/dev/null; then exit 0; fi
+            sleep 5
+          done
+          echo 'Target revision is not ready.' >&2
+          exit 1
 
   smoke-test-staging:
     needs: [build, staging]
@@ -160,16 +197,49 @@ jobs:
       - name: Capture current image
         id: prev
         run: |
-          IMG=$(az containerapp show -n "$APP_NAME" -g "${APP_NAME}-rg" --query "properties.template.containers[0].image" -o tsv 2>/dev/null || echo "")
+          IMG=$(az containerapp show -n "$APP_NAME" -g "${APP_NAME}-rg" --query "properties.template.containers[0].image" -o tsv)
+          test -n "$IMG"
           echo "image=$IMG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify GHCR pull before changing the app
+        env:
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          RELEASE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/read-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          if [ "$VISIBILITY" = public ]; then
+            docker pull --quiet "$RELEASE"
+            exit 0
+          fi
+          test -n "$GHCR_PULL_TOKEN" || { echo 'Missing GHCR_PULL_TOKEN'; exit 1; }
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_PULL_TOKEN" | docker login ghcr.io -u nkhoit --password-stdin
+          docker pull --quiet "$RELEASE"
+          az containerapp registry set -n "${APP_NAME}" -g "${APP_NAME}-rg" --server ghcr.io \
+            --username nkhoit --password "$GHCR_PULL_TOKEN" --output none
 
       - name: Deploy to production
         run: |
           az containerapp update \
             -n "$APP_NAME" \
             -g "${APP_NAME}-rg" \
-            --image "${{ needs.build.outputs.acr_login }}/$APP_NAME:${{ needs.build.outputs.tag }}" \
+            --image "${{ needs.build.outputs.image }}" \
             --min-replicas 1
+
+      - name: Require the new revision to become ready
+        env:
+          RELEASE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..36}; do
+            state=$(az containerapp show -n "${APP_NAME}" -g "${APP_NAME}-rg" --query '{latest:properties.latestRevisionName,ready:properties.latestReadyRevisionName,image:properties.template.containers[0].image}' -o json)
+            if jq -e --arg image "$RELEASE" '.image == $image and .latest != null and .latest == .ready' <<< "$state" >/dev/null; then exit 0; fi
+            sleep 5
+          done
+          echo 'Target revision is not ready.' >&2
+          exit 1
 
   smoke-test-prod:
     needs: production
@@ -228,17 +298,3 @@ jobs:
             -d text="[CI/CD] 🚨 *Production* smoke tests failed — rolled back to previous image.
           Commit: \`${GITHUB_SHA::8}\`
           [View run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})" || true
-
-  cleanup-registry:
-    needs: [build, smoke-test-prod]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Azure Login
-        uses: azure/login@v2
-        with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
-
-      - name: Keep the current image and the two before it, delete the rest
-        run: |
-          az acr run --registry "${{ needs.build.outputs.acr_name }}" \
-            --cmd "acr purge --filter '${APP_NAME}:^[0-9a-f]{8}$' --ago 0d --keep 3 --untagged" /dev/null
