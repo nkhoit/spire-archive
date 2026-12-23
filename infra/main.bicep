@@ -4,19 +4,6 @@ param location string = 'westus2'
 @description('Base name for resources (also used for Container App name)')
 param appName string = 'sts1-data'
 
-var acrName = toLower(replace('${appName}acr', '-', ''))
-
-resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
-  name: acrName
-  location: location
-  sku: {
-    name: 'Basic'
-  }
-  properties: {
-    adminUserEnabled: true
-  }
-}
-
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
   name: 'spire-archive-logs'
   location: location
@@ -42,6 +29,4 @@ resource env 'Microsoft.App/managedEnvironments@2023-05-01' = {
   }
 }
 
-output acrName string = acr.name
-output acrLoginServer string = acr.properties.loginServer
 output envName string = env.name
